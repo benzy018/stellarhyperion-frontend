@@ -14,6 +14,7 @@ import {
 import { usePathname } from "next/navigation";
 import type {
   StellarWalletContextValue,
+  WalletAdapterStatus,
   WalletApprovalProvenance,
   WalletInteractionMode,
 } from "./types";
@@ -44,6 +45,7 @@ import {
 import { assertSigningAuthorized } from "./signature";
 import styles from "./WalletPicker.module.css";
 import { WalletConnectionRecovery } from "./WalletConnectionRecovery";
+import { WalletProviderLogo } from "./WalletProviderLogo";
 import type { WalletConnectionGuidance } from "./sdk";
 
 import {
@@ -91,6 +93,8 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
   const [readOnlyError, setReadOnlyError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [inspectInput, setInspectInput] = useState("");
+  const [setupHelpOpen, setSetupHelpOpen] = useState(false);
+  const [mobileSetupHelp, setMobileSetupHelp] = useState(false);
   const [connectionFailure, setConnectionFailure] = useState<{
     wallet: StellarWalletId;
     guidance: WalletConnectionGuidance;
@@ -155,6 +159,12 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
   // Non-null when a periodic network check detects that the wallet is not on Stellar Testnet.
   // Signing is blocked while this is set. The message is actionable so the user knows what to fix.
   const [networkMismatch, setNetworkMismatch] = useState<string | null>(null);
+  // Tracks the adapter's reachability without ever issuing a signing request.
+  // Starts as "unavailable" and moves to "responding"/"unresponsive" as the network poller runs.
+  // Becomes "disconnected" on explicit disconnect.
+  const [adapterStatus, setAdapterStatus] = useState<WalletAdapterStatus>("unavailable");
+  // The last network passphrase the adapter reported (null for popup wallets or on failure).
+  const [reportedNetwork, setReportedNetwork] = useState<string | null>(null);
   // Tracks (at most) one outstanding signing request. It can be force-settled from here on
   // disconnect or explicit cancellation, so a vanished wallet extension/popup can never leave
   // this locked forever.
@@ -230,6 +240,8 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
       try {
         const passphrase = await walletNetwork(walletId, controller.signal);
         if (controller.signal.aborted) return;
+        setAdapterStatus("responding");
+        setReportedNetwork(passphrase);
         if (passphrase !== null && passphrase !== TESTNET.networkPassphrase) {
           const walletName =
             STELLAR_WALLETS.find((wallet) => wallet.id === walletId)?.name ?? "Your wallet";
@@ -239,6 +251,7 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
         }
       } catch {
         // A transient error does not set a mismatch; the sign-time check is the safety net.
+        if (!controller.signal.aborted) setAdapterStatus("unresponsive");
       }
     };
     void check();
@@ -445,6 +458,8 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
     setWalletId(null);
     setError(null);
     setReadOnlyError(null);
+    setAdapterStatus("disconnected");
+    setReportedNetwork(null);
     const storageError = saveWalletPreference(null);
     setPreferenceError(storageError);
     if (!storageError) setRememberedWallet(null);
@@ -647,6 +662,8 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
       readOnlyError,
       isReady,
       networkMismatch,
+      adapterStatus,
+      reportedNetwork,
       rememberedWallet,
       preferenceError,
       clearRememberedWallet,
@@ -680,6 +697,8 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
       readOnlyError,
       isReady,
       networkMismatch,
+      adapterStatus,
+      reportedNetwork,
       rememberedWallet,
       preferenceError,
       clearRememberedWallet,
@@ -707,8 +726,14 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
       {pickerOpen && (
         <Dialog title="Connect a Stellar wallet" onClose={closePicker}>
           <p className={styles.note}>
-            Choose a wallet for Stellar Testnet. Your wallet keeps your keys and approves each
-            signature.
+            Choose a wallet for Stellar Testnet.{" "}
+            {mode === "connected"
+              ? "Your site is connected to a wallet. Closing this dialog only hides it; choose Disconnect in the wallet panel to end the site's connection."
+              : mode === "read-only"
+                ? "You are viewing an account in read-only mode. Closing this dialog leaves that view unchanged."
+                : "No wallet is connected. Closing this dialog before choosing one leaves the site disconnected."}{" "}
+            Your wallet keeps your keys and approves each signature. Your reconnect preference is
+            saved only in this browser; it is not sent to Hyperion.
           </p>
           <WalletReturnNotice notice={walletReturn} onDismiss={clearWalletReturn} />
           <div className={styles.wallets}>
@@ -722,7 +747,10 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
                     void chooseWallet(wallet.id);
                   }}
                 >
-                  {authorizing === wallet.id ? `Connecting to ${wallet.name}...` : wallet.name}
+                  <WalletProviderLogo walletId={wallet.id} decorative className={styles.providerLogo} />
+                  <span>
+                    {authorizing === wallet.id ? `Connecting to ${wallet.name}...` : wallet.name}
+                  </span>
                 </button>
                 <span role="status">
                   {walletAvailabilityLabel(availability[wallet.id] ?? "unknown")}
@@ -738,6 +766,41 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
               </div>
             ))}
           </div>
+          <button
+            type="button"
+            className={styles.setupHelpButton}
+            aria-expanded={setupHelpOpen}
+            aria-controls="wallet-setup-help"
+            onClick={() => {
+              if (!setupHelpOpen)
+                setMobileSetupHelp(/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent));
+              setSetupHelpOpen(!setupHelpOpen);
+            }}
+          >
+            {setupHelpOpen ? "Hide wallet setup help" : "Need help setting up a wallet?"}
+          </button>
+          {setupHelpOpen && (
+            <section id="wallet-setup-help" className={styles.setupHelp} aria-label="Wallet setup help">
+              <p className={styles.note}>
+                {mobileSetupHelp
+                  ? "On a phone or tablet, check the wallet providers below for app and browser support. Return to this page in a compatible browser and choose a wallet, or try a desktop browser if needed."
+                  : "On a computer, install a supported wallet extension from its official site, or choose a wallet that opens in a popup. Return here and refresh the page if an extension was just installed."}
+              </p>
+              <p className={styles.note}>
+                Before connecting, make sure your wallet is set to Stellar Testnet. Viewing this
+                help or opening a resource does not request a connection or approve a transaction.
+              </p>
+              <ul className={styles.setupHelpLinks}>
+                {STELLAR_WALLETS.map((wallet) => (
+                  <li key={wallet.id}>
+                    <a href={wallet.url} target="_blank" rel="noopener noreferrer">
+                      {wallet.name} official website
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           {connectionFailure && failedWallet && (
             <WalletConnectionRecovery
               guidance={connectionFailure.guidance}
@@ -798,4 +861,35 @@ export function useStellarWallet() {
   const value = useContext(Context);
   if (!value) throw new Error("useStellarWallet requires StellarWalletProvider.");
   return value;
+}
+
+/**
+ * Returns a read-only snapshot of the wallet connection state for display panels.
+ * Never issues a signature request or opens the wallet picker.
+ */
+export function useWalletConnectionStatus() {
+  const {
+    walletId,
+    reportedNetwork,
+    adapterStatus,
+    mode,
+    shortAddress,
+    networkMismatch,
+  } = useStellarWallet();
+
+  const walletName = walletId
+    ? (STELLAR_WALLETS.find((w) => w.id === walletId)?.name ?? walletId)
+    : null;
+
+  return useMemo(
+    () => ({
+      walletName,
+      reportedNetwork,
+      adapterStatus,
+      mode,
+      shortAddress,
+      networkMismatch,
+    }),
+    [walletName, reportedNetwork, adapterStatus, mode, shortAddress, networkMismatch],
+  );
 }
